@@ -21,6 +21,7 @@ the actions SGLang returns for pi0.5.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -129,18 +130,117 @@ class Pi05RTCGuidance:
 def rtc_guided_velocity(
     x_t: torch.Tensor,
     velocity: torch.Tensor,
-    time: float,
+    time: float | torch.Tensor,
     target: torch.Tensor,
     weights: torch.Tensor,
-    guidance_weight: float,
+    guidance_weight: float | torch.Tensor,
 ) -> torch.Tensor:
     """Pull the predicted actions ``x_t - t * v`` toward the weighted target."""
     predicted = x_t - time * velocity
     return velocity - guidance_weight * (target - predicted) * weights
 
 
+@dataclass(frozen=True)
+class Pi05RTCBatchGuidance:
+    """Per-row guidance for a grouped denoise call (research prototype).
+
+    ``rows[i]`` is row ``i``'s own batch-1 :class:`Pi05RTCGuidance`, or None
+    for an ordinary row. Each row keeps its own target, prefix weights,
+    inference delay and maximum guidance weight.
+    """
+
+    rows: tuple[Pi05RTCGuidance | None, ...]
+
+    def __post_init__(self):
+        if not isinstance(self.rows, tuple) or not self.rows:
+            raise ValueError("RTC batch guidance needs a nonempty tuple of rows")
+        for guide in self.rows:
+            if guide is None:
+                continue
+            if not isinstance(guide, Pi05RTCGuidance):
+                raise ValueError("RTC batch guidance rows must be Pi05RTCGuidance")
+            if guide.actions.shape[0] != 1:
+                raise ValueError("Each RTC batch guidance row must hold one request")
+        if all(guide is None for guide in self.rows):
+            raise ValueError("RTC batch guidance has no guided row")
+
+    @property
+    def batch_size(self) -> int:
+        return len(self.rows)
+
+    def prepare(
+        self, x_t: torch.Tensor, row_times: Sequence[Sequence[float]]
+    ) -> Pi05RTCBatchState:
+        """Build per-row targets, weights and step schedules, once per call.
+
+        ``row_times[i][s]`` is row ``i``'s time at loop step ``s``, the same
+        host float32 values the batch-1 path uses, so every guided row repeats
+        the batch-1 arithmetic element for element.
+        """
+        batch = x_t.shape[0]
+        if self.batch_size != batch or len(row_times) != batch:
+            raise ValueError("RTC batch guidance does not match the action batch")
+        steps = len(row_times[0])
+        if any(len(times) != steps for times in row_times):
+            raise ValueError("Every row needs one time per loop step")
+        target = x_t.new_zeros(x_t.shape)
+        weights = x_t.new_zeros(x_t.shape)
+        times = torch.zeros(steps, batch, dtype=torch.float32)
+        strengths = torch.zeros(steps, batch, dtype=torch.float32)
+        active = torch.zeros(batch, dtype=torch.bool)
+        for row, guide in enumerate(self.rows):
+            if guide is None:
+                continue
+            row_target, row_weights = guide.prepare(x_t[row : row + 1])
+            target[row : row + 1] = row_target
+            weights[row : row + 1] = row_weights
+            active[row] = True
+            for step, time in enumerate(row_times[row]):
+                times[step, row] = time
+                strengths[step, row] = rtc_guidance_weight(
+                    time, guide.max_guidance_weight
+                )
+        # One host-to-device copy per call; no device sync inside the loop.
+        shape = (steps, batch, 1, 1)
+        return Pi05RTCBatchState(
+            target=target,
+            weights=weights,
+            active=active.to(x_t.device)[:, None, None],
+            times=times.reshape(shape).to(x_t.device, x_t.dtype),
+            strengths=strengths.reshape(shape).to(x_t.device, x_t.dtype),
+        )
+
+
+@dataclass(frozen=True)
+class Pi05RTCBatchState:
+    target: torch.Tensor
+    weights: torch.Tensor
+    active: torch.Tensor
+    times: torch.Tensor
+    strengths: torch.Tensor
+
+    def guided_velocity(
+        self, x_t: torch.Tensor, velocity: torch.Tensor, step: int
+    ) -> torch.Tensor:
+        """``rtc_guided_velocity`` per row; unguided rows return ``velocity`` as is.
+
+        Returns a new tensor, so a graph's static output buffer is only read.
+        """
+        guided = rtc_guided_velocity(
+            x_t,
+            velocity,
+            self.times[step],
+            self.target,
+            self.weights,
+            self.strengths[step],
+        )
+        return torch.where(self.active, guided, velocity)
+
+
 __all__ = [
     "DEFAULT_MAX_GUIDANCE_WEIGHT",
+    "Pi05RTCBatchGuidance",
+    "Pi05RTCBatchState",
     "Pi05RTCGuidance",
     "rtc_guidance_weight",
     "rtc_guided_velocity",

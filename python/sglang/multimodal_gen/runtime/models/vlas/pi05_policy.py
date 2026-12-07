@@ -61,6 +61,8 @@ from sglang.multimodal_gen.runtime.vla.pi05_ragged import (
     ragged_attention_available,
 )
 from sglang.multimodal_gen.runtime.vla.pi05_rtc import (
+    Pi05RTCBatchGuidance,
+    Pi05RTCBatchState,
     Pi05RTCGuidance,
     rtc_guidance_weight,
     rtc_guided_velocity,
@@ -84,6 +86,11 @@ class Pi05CheckpointManifest:
     model_path: str
     safetensor_files: list[str] = field(default_factory=list)
     skipped_lm_head_keys: list[str] = field(default_factory=list)
+
+
+def _host_timesteps(num_steps: int) -> list[float]:
+    """The float32 schedule ``sample_actions`` uses, as host floats."""
+    return torch.linspace(1.0, 1.0 / num_steps, num_steps, dtype=torch.float32).tolist()
 
 
 class Pi05ActionExpert(nn.Module):
@@ -1393,8 +1400,17 @@ class Pi05PolicyModel(nn.Module):
         num_steps: int,
         use_cuda_graph: bool = True,
         generator: torch.Generator | None = None,
-        rtc_guidance: Pi05RTCGuidance | None = None,
+        rtc_guidance: Pi05RTCGuidance | Pi05RTCBatchGuidance | None = None,
     ) -> torch.Tensor:
+        # Grouped (padded) RTC keeps per-row guidance; the batch-1 path below
+        # is unchanged.
+        batch_rtc = None
+        if isinstance(rtc_guidance, Pi05RTCBatchGuidance):
+            batch_rtc, rtc_guidance = rtc_guidance, None
+            if batch_rtc.batch_size != observation.batch_size:
+                raise ValueError("pi0.5 RTC batch guidance does not match the batch")
+            if get_vla_split_group() is not None:
+                raise ValueError("pi0.5 RTC guidance does not support split VLA stages")
         if rtc_guidance is not None:
             # Guidance needs each step's velocity on the host process. Reject
             # the paths that would otherwise drop it silently.
@@ -1415,7 +1431,7 @@ class Pi05PolicyModel(nn.Module):
             prefix_context,
             self.config.action_horizon,
         )
-        if rtc_guidance is not None and action_sp_enabled:
+        if (rtc_guidance is not None or batch_rtc is not None) and action_sp_enabled:
             raise ValueError(
                 "pi0.5 RTC guidance does not support action sequence parallelism"
             )
@@ -1467,6 +1483,11 @@ class Pi05PolicyModel(nn.Module):
             rtc_times = torch.linspace(
                 1.0, 1.0 / num_steps, num_steps, dtype=torch.float32
             ).tolist()
+        batch_rtc_state = None
+        if batch_rtc is not None:
+            batch_rtc_state = batch_rtc.prepare(
+                x_t, [_host_timesteps(num_steps)] * observation.batch_size
+            )
         for step, timestep_value in enumerate(timesteps):
             timestep = timestep_value.expand(observation.batch_size)
             velocity = self.denoise_step(
@@ -1489,6 +1510,8 @@ class Pi05PolicyModel(nn.Module):
                         rtc_times[step], rtc_guidance.max_guidance_weight
                     ),
                 )
+            elif batch_rtc_state is not None:
+                velocity = batch_rtc_state.guided_velocity(x_t, velocity, step)
             x_t.add_(velocity, alpha=dt)
         if action_sp_enabled:
             x_t = sequence_model_parallel_all_gather(x_t.contiguous(), dim=1)
@@ -1545,35 +1568,50 @@ class Pi05PolicyModel(nn.Module):
         dts: list[float],
         *,
         use_cuda_graph: bool = True,
+        rtc: Pi05RTCBatchState | None = None,
     ) -> torch.Tensor:
-        """Run one Euler step per entry of ``timesteps`` (each ``[batch]``) on ``x_t`` in place."""
-        batch_size = x_t.shape[0]
-        runner = self._ragged_denoise_runner(batch_size)
-        cache = runner.cache(batch_size)
-        cache.load(prefix_context)
-        position_ids = cache.action_position_ids()
+        """Run one Euler step per entry of ``timesteps`` (each ``[batch]``) on ``x_t`` in place.
 
-        def step(current_cache, current_positions, current_x, current_t):
-            return self.core_model.denoise_step(
-                None,
-                current_cache,
-                current_x,
-                current_t,
-                denoise_layout=(None, current_positions),
-            )
+        With ``rtc``, each guided row's velocity is corrected after the
+        captured step and before its Euler update, outside the graph.
+        """
+        # One set of K/V buffers and graphs serves every ragged call; a second
+        # call while one is running would overwrite the first call's rows.
+        if getattr(self, "_ragged_active", False):
+            raise RuntimeError("ragged denoise is not reentrant")
+        self._ragged_active = True
+        try:
+            batch_size = x_t.shape[0]
+            runner = self._ragged_denoise_runner(batch_size)
+            cache = runner.cache(batch_size)
+            cache.load(prefix_context)
+            position_ids = cache.action_position_ids()
 
-        uniform_dt = dts[0] if all(dt == dts[0] for dt in dts) else None
-        for timestep in timesteps:
-            if use_cuda_graph:
-                velocity = runner.step(step, cache, position_ids, x_t, timestep)
-            else:
-                velocity = step(cache, position_ids, x_t, timestep)
-            if uniform_dt is not None:
-                x_t.add_(velocity, alpha=uniform_dt)
-            else:
-                for row, dt in enumerate(dts):
-                    x_t[row : row + 1].add_(velocity[row : row + 1], alpha=dt)
-        return x_t
+            def step(current_cache, current_positions, current_x, current_t):
+                return self.core_model.denoise_step(
+                    None,
+                    current_cache,
+                    current_x,
+                    current_t,
+                    denoise_layout=(None, current_positions),
+                )
+
+            uniform_dt = dts[0] if all(dt == dts[0] for dt in dts) else None
+            for index, timestep in enumerate(timesteps):
+                if use_cuda_graph:
+                    velocity = runner.step(step, cache, position_ids, x_t, timestep)
+                else:
+                    velocity = step(cache, position_ids, x_t, timestep)
+                if rtc is not None:
+                    velocity = rtc.guided_velocity(x_t, velocity, index)
+                if uniform_dt is not None:
+                    x_t.add_(velocity, alpha=uniform_dt)
+                else:
+                    for row, dt in enumerate(dts):
+                        x_t[row : row + 1].add_(velocity[row : row + 1], alpha=dt)
+            return x_t
+        finally:
+            self._ragged_active = False
 
     def sample_actions_ragged(
         self,
@@ -1582,6 +1620,7 @@ class Pi05PolicyModel(nn.Module):
         noise: torch.Tensor | None,
         num_steps: int,
         use_cuda_graph: bool = True,
+        rtc_guidance: Pi05RTCBatchGuidance | None = None,
     ) -> torch.Tensor:
         """Denoise a grouped batch whose rows keep their own prefix lengths."""
         batch_size = prefix_context.prefix_pad_masks.shape[0]
@@ -1590,6 +1629,9 @@ class Pi05PolicyModel(nn.Module):
             if noise is None
             else noise.to(device=self.device, dtype=torch.float32).clone()
         )
+        rtc = None
+        if rtc_guidance is not None:
+            rtc = rtc_guidance.prepare(x_t, [_host_timesteps(num_steps)] * batch_size)
         timesteps = torch.linspace(
             1.0, 1.0 / num_steps, num_steps, dtype=torch.float32, device=self.device
         )
@@ -1599,6 +1641,7 @@ class Pi05PolicyModel(nn.Module):
             [t.expand(batch_size) for t in timesteps],
             [-1.0 / num_steps] * batch_size,
             use_cuda_graph=use_cuda_graph,
+            **({} if rtc is None else {"rtc": rtc}),
         )
 
     def warmup_actions(self, batch_size: int = 1) -> torch.Tensor:

@@ -39,6 +39,10 @@ class Pi05PipelineConfig(PipelineConfig):
     # returned verbatim; guidance_actions blend the overlap after them.
     supports_action_prefix: bool = True
     supports_rtc_guidance: bool = True
+    # Batch chunks of different realtime sessions together (research; off).
+    # Needs the scheduler's per-member admission and deadline-aware batch
+    # formation. RTC chunks still run alone unless grouped RTC is enabled.
+    supports_independent_action_sessions: bool = False
     default_num_inference_steps: int = 10
     time_embedding_min_period: float = 4e-3
     time_embedding_max_period: float = 4.0
@@ -242,6 +246,11 @@ class Pi05PipelineConfig(PipelineConfig):
 
     def supports_native_grouped_requests(self):
         return True
+
+    def supports_dynamic_batching_for_request(self, req) -> bool:
+        # A solo chunk keeps batch-1 numerics: grouped denoising is not
+        # bit-identical to the single-request path.
+        return not (getattr(req, "extra", None) or {}).get("action_solo")
 
     def supports_openpi_endpoint(self) -> bool:
         return True
