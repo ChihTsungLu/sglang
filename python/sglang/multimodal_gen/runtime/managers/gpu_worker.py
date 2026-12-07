@@ -364,6 +364,21 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # than letting the first denoise step trigger a full-heap collection
         gc.collect()
 
+    def realtime_admission_error(self, req: Req) -> str | None:
+        """Per-request admission for a batch of action chunks; None admits.
+
+        Read-only: the session cache is not forked or changed. ``attach``
+        still checks again inside the forward.
+        """
+        realtime = req.extra.get("action_realtime") or {}
+        deadline = realtime.get("deadline_unix_ms")
+        if deadline is not None and deadline <= time.time_ns() // 1_000_000:
+            return "action_deadline_exceeded"
+        conflict = self._realtime_sessions.action_conflict(req)
+        if conflict is not None:
+            return f"action_input_rejected: {conflict}"
+        return None
+
     def release_realtime_session(self, session_id: str) -> OutputBatch:
         """release the session of a realtime connection"""
         if not session_id:
@@ -860,6 +875,15 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 if execution_start_time is not None
                 else time.monotonic()
             )
+            sessions = [
+                item.realtime_session_id
+                for item in log_reqs
+                if item.extra.get("action_session")
+            ]
+            if len(sessions) != len(set(sessions)):
+                # The scheduler never puts two chunks of one session in a
+                # batch: both would fork the same committed history.
+                raise RuntimeError("one realtime session appears twice in a batch")
             for item in log_reqs:
                 deadline = item.extra.get("action_realtime", {}).get("deadline_unix_ms")
                 if deadline is not None and len(log_reqs) == 1:

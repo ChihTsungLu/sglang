@@ -246,7 +246,9 @@ class Scheduler(
         self._pi05_sequence = 0
         self._batching_max_size = server_args.batching_max_size
         self._batching_delay_s = server_args.batching_delay_ms / 1000.0
-        self._action_service_times = deque(maxlen=8)
+        # Recent action-batch service times, per batch size: a B=8 forward
+        # must not be planned from a run of B=1 samples.
+        self._action_service_times: dict[int, deque[float]] = {}
         self._batch_metrics_enabled = server_args.enable_batching_metrics
         self._batch_metrics_window = BatchMetricsWindow()
         self._batch_admission = BatchAdmissionController(server_args, gpu_id=local_rank)
@@ -384,7 +386,9 @@ class Scheduler(
         ):
             started = time.monotonic()
             result = self._handle_generation(reqs, allow_dynamic_batching=len(reqs) > 1)
-            self._action_service_times.append(time.monotonic() - started)
+            self._action_service_times.setdefault(len(reqs), deque(maxlen=8)).append(
+                time.monotonic() - started
+            )
             return result
         if len(reqs) > 1 and all(isinstance(req, Req) for req in reqs):
             return self._handle_generation(reqs, allow_dynamic_batching=True)
@@ -430,6 +434,10 @@ class Scheduler(
                     if streaming
                     else list(restored)
                 )
+        if allow_dynamic_batching and len(reqs) > 1:
+            isolated = self._isolate_rejected_action_chunks(reqs)
+            if isolated is not None:
+                return isolated
         if self._async_output_save:
             # continuous forward/save overlap must occasionally leave GC enabled
             if request_gc.needs_collection_window() or any(
@@ -530,6 +538,45 @@ class Scheduler(
                     reqs=reqs,
                     error_msg=f"Dynamic batching failed: {e}",
                 )
+
+    def _isolate_rejected_action_chunks(self, reqs: list[Req]):
+        """Answer expired or stale action chunks alone; batch the rest.
+
+        Returns None when every member is admitted. Otherwise the rejected
+        members get their own error (408 / 409 at the frontend) and the
+        admitted members run as one batch, in the original request order.
+        Only reads the session cache; ``attach`` checks again in the forward.
+        """
+        check = getattr(self.worker, "realtime_admission_error", None)
+        if check is None or not all(req.extra.get("action_session") for req in reqs):
+            return None
+        errors = [check(req) for req in reqs]
+        if not any(errors):
+            return None
+        for req, error in zip(reqs, errors):
+            if error is not None:
+                logger.info(
+                    "Rejected action chunk %s before the batch: %s",
+                    req.request_id,
+                    error,
+                )
+        live = [req for req, error in zip(reqs, errors) if error is None]
+        outputs = (
+            self._handle_generation(live, allow_dynamic_batching=len(live) > 1)
+            if live
+            else []
+        )
+        streaming = isinstance(outputs, _SequentiallyReturnedOutputs)
+        if streaming:
+            outputs = outputs.outputs
+        elif not isinstance(outputs, list):
+            outputs = [outputs]
+        live_outputs = iter(outputs)
+        restored = (
+            OutputBatch(error=error) if error is not None else next(live_outputs)
+            for error in errors
+        )
+        return _SequentiallyReturnedOutputs(restored) if streaming else list(restored)
 
     def _execute_generation_grouped(
         self, reqs: List[Req]
@@ -795,20 +842,52 @@ class Scheduler(
     def _has_realtime_session(req: Req) -> bool:
         return bool(req.realtime_session_id) or req.session is not None
 
-    def _can_wait_for_action_batch(self, reqs, wait_s):
-        deadlines = [
+    def _estimate_action_service_s(self, batch_size: int) -> float | None:
+        """Slowest recent service time for a batch of this size, or None.
+
+        Without samples for this size, the nearest larger size bounds it
+        from above; otherwise the largest smaller size is scaled linearly.
+        """
+        samples = {n: max(d) for n, d in self._action_service_times.items() if d}
+        if batch_size in samples:
+            return samples[batch_size]
+        larger = [t for n, t in samples.items() if n > batch_size]
+        if larger:
+            return min(larger)
+        smaller = [n for n in samples if n < batch_size]
+        if smaller:
+            n = max(smaller)
+            return samples[n] * batch_size / n
+        return None
+
+    @staticmethod
+    def _action_deadlines(reqs) -> list[int]:
+        return [
             r.extra["action_realtime"]["deadline_unix_ms"]
             for r in reqs
-            if r.extra.get("action_realtime")
+            if isinstance(r, Req) and r.extra.get("action_realtime")
         ]
+
+    def _can_wait_for_action_batch(self, reqs, wait_s):
+        deadlines = self._action_deadlines(reqs)
         if not deadlines:
             return True
         # Cold workers have no service-time estimate. Once warm, reserve the
-        # slowest recent forward plus the remainder of the configured dwell.
-        return bool(self._action_service_times) and (
-            min(deadlines) - time.time_ns() // 1_000_000
-            > 1000 * (max(self._action_service_times) + wait_s)
+        # service time of a batch one larger plus the rest of the dwell.
+        estimate = self._estimate_action_service_s(len(reqs) + 1)
+        return estimate is not None and (
+            min(deadlines) - time.time_ns() // 1_000_000 > 1000 * (estimate + wait_s)
         )
+
+    def _action_batch_can_grow(self, reqs, candidate) -> bool:
+        """False when adding ``candidate`` would let the earliest deadline expire."""
+        deadlines = self._action_deadlines([*reqs, candidate])
+        if not deadlines:
+            return True
+        estimate = self._estimate_action_service_s(len(reqs) + 1)
+        if estimate is None:
+            return True
+        return min(deadlines) - time.time_ns() // 1_000_000 > 1000 * estimate
 
     def _sessions_require_single_request(self, left: Req, right: Req) -> bool:
         if not (self._has_realtime_session(left) or self._has_realtime_session(right)):
@@ -1374,10 +1453,35 @@ class Scheduler(
             )
             if split.metrics is not None:
                 split.metrics.request_id = req.request_id
+            if not self._action_output_matches(split.output, req):
+                logger.error(
+                    "Batched action output does not belong to request %s; refusing to split",
+                    req.request_id,
+                )
+                return None
             outputs.append(split)
             start = end
 
         return outputs
+
+    @staticmethod
+    def _action_output_matches(output: Any, req: Req) -> bool:
+        """An action output that names its request must name this one.
+
+        Positional splitting trusts the pipeline's row order; a robot must
+        never receive another robot's actions, so a mismatch fails closed.
+        """
+        if not isinstance(output, list):
+            return True
+        for item in output:
+            if (
+                isinstance(item, dict)
+                and "actions" in item
+                and item.get("request_id") is not None
+                and item["request_id"] != req.request_id
+            ):
+                return False
+        return True
 
     def _dynamic_batching_enabled(self) -> bool:
         """Return whether this server and pipeline can use dynamic batching.
@@ -1465,6 +1569,9 @@ class Scheduler(
             if isinstance(candidate_req, Req) and self._can_dynamic_batch(
                 req, candidate_req
             ):
+                if not self._action_batch_can_grow(compatible_reqs, candidate_req):
+                    reject_reasons.append("action_deadline")
+                    break
                 admission_reject = self._batch_admission.reject_reason_for_candidate(
                     compatible_reqs, candidate_req
                 )

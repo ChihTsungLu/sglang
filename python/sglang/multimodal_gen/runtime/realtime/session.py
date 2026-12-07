@@ -154,23 +154,37 @@ class RealtimeSessionCache:
         )
         return released
 
+    def action_conflict(self, req: Any) -> str | None:
+        """The error ``attach`` would raise for an action chunk, without forking.
+
+        Lets a batch admit or reject each member before any member's session
+        is forked, so one stale chunk cannot fail its peers.
+        """
+        session_id = RealtimeSession.resolve_session_id(req)
+        if session_id is None or not getattr(req, "extra", {}).get("action_session"):
+            return None
+        old = self._sessions.get(session_id)
+        step = req.extra.get("action_realtime", {}).get("start_step")
+        if (
+            step is not None
+            and old is not None
+            and old.last_action_step is not None
+            and step <= old.last_action_step
+        ):
+            return "action_chunk_conflict: a chunk for this or a later control step already committed"
+        return None
+
     def attach(self, req: Any) -> None:
         session_id = RealtimeSession.resolve_session_id(req)
         if session_id is None:
             return
 
         if getattr(req, "extra", {}).get("action_session"):
+            conflict = self.action_conflict(req)
+            if conflict is not None:
+                raise ValueError(conflict)
             old = self._sessions.get(session_id)
             step = req.extra.get("action_realtime", {}).get("start_step")
-            if (
-                step is not None
-                and old is not None
-                and old.last_action_step is not None
-                and step <= old.last_action_step
-            ):
-                raise ValueError(
-                    "action_chunk_conflict: a chunk for this or a later control step already committed"
-                )
             req.session = old.fork() if old is not None else RealtimeSession()
             if step is not None:
                 req.session.last_action_step = step
