@@ -247,11 +247,6 @@ class Pi05PipelineConfig(PipelineConfig):
     def supports_native_grouped_requests(self):
         return True
 
-    def supports_dynamic_batching_for_request(self, req) -> bool:
-        # A solo chunk keeps batch-1 numerics: grouped denoising is not
-        # bit-identical to the single-request path.
-        return not (getattr(req, "extra", None) or {}).get("action_solo")
-
     def supports_openpi_endpoint(self) -> bool:
         return True
 

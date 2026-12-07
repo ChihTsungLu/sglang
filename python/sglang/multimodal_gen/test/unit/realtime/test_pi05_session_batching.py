@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pi0.5 side of realtime session batching: default off, solo chunks, shared buffers."""
+"""Pi0.5 side of realtime session batching: default off, shared ragged buffers."""
 
 from types import SimpleNamespace
 
@@ -21,15 +21,6 @@ def test_pi05_sessions_are_never_batched_by_default():
     scheduler = make_scheduler(batching=None)
     reqs = [chunk(n, n, 1) for n in "abc"]
     assert dispatch_all(scheduler, reqs, at=0.0) == [["a"], ["b"], ["c"]]
-
-
-def test_solo_chunks_run_alone_without_holding_back_others():
-    scheduler = make_scheduler(delay_s=0.0)
-    reqs = [chunk("a", "a", 1), chunk("solo", "s", 1, solo=True), chunk("b", "b", 1)]
-    assert dispatch_all(scheduler, reqs, at=0.0) == [["a", "b"], ["solo"]]
-    scheduler = make_scheduler(delay_s=0.0)
-    reqs = [chunk("solo", "s", 1, solo=True), chunk("a", "a", 1), chunk("b", "b", 1)]
-    assert dispatch_all(scheduler, reqs, at=0.0) == [["solo"], ["a", "b"]]
 
 
 def test_ragged_denoise_is_not_reentrant_and_releases_the_guard():
