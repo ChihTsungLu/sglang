@@ -25,7 +25,10 @@ from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_tensor_from_rank,
     get_vla_split_group,
 )
-from sglang.multimodal_gen.runtime.vla.pi05_rtc import Pi05RTCGuidance
+from sglang.multimodal_gen.runtime.vla.pi05_rtc import (
+    Pi05RTCBatchGuidance,
+    Pi05RTCGuidance,
+)
 from sglang.multimodal_gen.runtime.vla.pi05_segment import (
     Pi05FlowState,
     advance_pi05_segment,
@@ -44,6 +47,12 @@ def _has_rtc_rows(batch: Req) -> bool:
         realtime.get("action_prefix") is not None
         or realtime.get("guidance_actions") is not None
     )
+
+
+def _grouped_rtc_enabled(server_args: ServerArgs | None) -> bool:
+    """RTC rows join prefix groups only when session batching is opted in."""
+    config = getattr(server_args, "pipeline_config", None)
+    return bool(getattr(config, "supports_independent_action_sessions", False))
 
 
 def rtc_guidance(batch: Req) -> Pi05RTCGuidance | None:
@@ -136,8 +145,9 @@ def _grouped_fingerprint(
         return ("single", id(batch))
     if (
         batch.is_warmup
-        # RTC guidance runs only on the batch-1 action path.
-        or _has_rtc_rows(batch)
+        # RTC guidance runs on the batch-1 action path unless session
+        # batching is opted in.
+        or (_has_rtc_rows(batch) and not _grouped_rtc_enabled(server_args))
         or get_vla_split_group() is not None
         or _effective_prefix_cache_enabled(batch, server_args)
         or batch.generator is not None
@@ -228,6 +238,7 @@ class VLAPrefixEncodingStage(PipelineStage):
 
             for offset, (index, batch) in enumerate(group):
                 state = vla_state(batch)
+                state["prefix_group_row"] = offset
                 state["observation_group"] = grouped_observation
                 state["prefix_context_group"] = prefix_context
                 state["prefix_context"] = slice_prefix_context(
@@ -401,7 +412,11 @@ class VLAActionDenoisingStage(PipelineStage):
 
         def action_fingerprint(batch: Req) -> tuple[Any, ...]:
             prefix_context = vla_state(batch).get("prefix_context_group")
-            if _has_rtc_rows(batch) and prefix_context is not None:
+            if (
+                _has_rtc_rows(batch)
+                and prefix_context is not None
+                and not _grouped_rtc_enabled(server_args)
+            ):
                 # The prefix stage encodes RTC requests alone; a grouped one
                 # would shift the rows the other requests read.
                 raise RuntimeError("pi0.5 RTC request was grouped at prefix encoding")
@@ -428,12 +443,21 @@ class VLAActionDenoisingStage(PipelineStage):
             start = time.perf_counter()
             options = vla_options(group_batches[0])
             observation = vla_state(group_batches[0])["observation_group"]
+            rows = _grouped_rtc_rows(
+                group, prefix_context, _grouped_rtc_enabled(server_args)
+            )
+            rtc_kwargs = {}
+            if rows is not None:
+                rtc_kwargs["rtc_guidance"] = Pi05RTCBatchGuidance(
+                    tuple(rtc_guidance(batch) for batch in rows)
+                )
             if self.policy_model.ragged_actions_supported(prefix_context):
                 actions = self.policy_model.sample_actions_ragged(
                     prefix_context,
                     noise=observation.noise,
                     num_steps=group_batches[0].num_inference_steps,
                     use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
+                    **rtc_kwargs,
                 )
             else:
                 actions = self.policy_model.sample_actions(
@@ -443,7 +467,11 @@ class VLAActionDenoisingStage(PipelineStage):
                     num_steps=group_batches[0].num_inference_steps,
                     use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
                     generator=None,
+                    **rtc_kwargs,
                 )
+            if rows is not None:
+                for row, batch in enumerate(rows):
+                    _overwrite_committed_rows(actions, row, batch)
             synchronize_vla_action_tensor(actions)
             actions_out = materialize_vla_action_batch(
                 actions,
@@ -455,6 +483,9 @@ class VLAActionDenoisingStage(PipelineStage):
 
             for offset, (index, batch) in enumerate(group):
                 state = vla_state(batch)
+                if rows is not None:
+                    # Row identity from the prefix stage, not the group order.
+                    offset = state["prefix_group_row"]
                 vla_timings(batch)["action_denoise_ms"] = action_ms
                 state["parallel"] = parallel_info
                 state["actions_output"] = actions_out[offset]
@@ -620,6 +651,42 @@ class VLAActionDenoisingStage(PipelineStage):
         state["parallel"] = parallel_info
         state["actions"] = actions
         return batch
+
+
+def _grouped_rtc_rows(
+    group: list[tuple[int, Req]], prefix_context: Any, enabled: bool
+) -> list[Req] | None:
+    """Requests ordered by their prefix row when the group carries RTC rows.
+
+    Returns None for a group without RTC rows (unchanged behavior). Raises
+    rather than guess when a row is missing or claimed twice, so guidance can
+    never land on another request's row or be dropped.
+    """
+    if not any(_has_rtc_rows(batch) for _, batch in group):
+        return None
+    if not enabled:
+        raise RuntimeError("pi0.5 RTC request was grouped at prefix encoding")
+    size = prefix_context.prefix_pad_masks.shape[0]
+    rows: list[Req | None] = [None] * size
+    for _, batch in group:
+        row = vla_state(batch).get("prefix_group_row")
+        if not isinstance(row, int) or not 0 <= row < size or rows[row] is not None:
+            raise RuntimeError("pi0.5 grouped RTC row mapping is inconsistent")
+        rows[row] = batch
+    if any(batch is None for batch in rows):
+        raise RuntimeError("pi0.5 grouped RTC group is missing a prefix row")
+    return rows
+
+
+def _overwrite_committed_rows(actions: torch.Tensor, row: int, batch: Req) -> None:
+    """Return a request's committed rows verbatim, as the batch-1 path does."""
+    if rtc_guidance(batch) is None:
+        return
+    prefix = batch.extra["action_realtime"].get("action_prefix")
+    if prefix is not None:
+        actions[row, : len(prefix), : prefix.shape[1]] = torch.from_numpy(prefix).to(
+            actions.device, actions.dtype
+        )
 
 
 class VLAActionPostprocessStage(PipelineStage):
