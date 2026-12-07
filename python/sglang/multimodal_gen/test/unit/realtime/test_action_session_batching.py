@@ -184,6 +184,19 @@ def test_single_survivor_runs_alone_and_all_rejected_never_reach_the_worker():
     assert CONFLICT in outs[0].error and outs[1].error == "action_deadline_exceeded"
 
 
+def test_plain_request_batched_with_session_chunks_is_not_failed_by_a_stale_peer():
+    worker = CpuWorker()
+    worker.commit("b", 5)
+    scheduler = make_scheduler(worker)
+    plain = chunk("plain", "unused", 0)
+    plain.realtime_session_id = None
+    del plain.extra["action_session"], plain.extra["action_realtime"]
+    outs = run(scheduler, [chunk("a", "a", 1), plain, chunk("b", "b", 5)])
+    assert worker.calls == [["a", "plain"]]
+    assert [owner(o) for o in outs] == ["a", "plain", None]
+    assert CONFLICT in outs[2].error
+
+
 def test_admission_check_is_read_only():
     worker = CpuWorker()
     worker.commit("a", 3)

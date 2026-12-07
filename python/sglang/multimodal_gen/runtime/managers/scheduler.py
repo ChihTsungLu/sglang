@@ -548,7 +548,8 @@ class Scheduler(
         Only reads the session cache; ``attach`` checks again in the forward.
         """
         check = getattr(self.worker, "realtime_admission_error", None)
-        if check is None or not all(req.extra.get("action_session") for req in reqs):
+        # Any session chunk can be stale or late; plain requests are admitted.
+        if check is None or not any(req.extra.get("action_session") for req in reqs):
             return None
         errors = [check(req) for req in reqs]
         if not any(errors):
