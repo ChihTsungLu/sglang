@@ -142,7 +142,7 @@ def rtc_guided_velocity(
 
 @dataclass(frozen=True)
 class Pi05RTCBatchGuidance:
-    """Per-row guidance for a grouped denoise call (research prototype).
+    """Per-row guidance for a grouped denoise call.
 
     ``rows[i]`` is row ``i``'s own batch-1 :class:`Pi05RTCGuidance`, or None
     for an ordinary row. Each row keeps its own target, prefix weights,

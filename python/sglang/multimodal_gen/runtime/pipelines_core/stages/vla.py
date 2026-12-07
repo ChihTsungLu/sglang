@@ -29,11 +29,6 @@ from sglang.multimodal_gen.runtime.vla.pi05_rtc import (
     Pi05RTCBatchGuidance,
     Pi05RTCGuidance,
 )
-
-# Research gate for grouped RTC denoising. Off: RTC requests run alone on the
-# batch-1 path (the GPU-validated behavior). The scheduler never batches
-# realtime session requests for pi0.5 either way.
-GROUPED_RTC_ENABLED = False
 from sglang.multimodal_gen.runtime.vla.pi05_segment import (
     Pi05FlowState,
     advance_pi05_segment,
@@ -52,6 +47,12 @@ def _has_rtc_rows(batch: Req) -> bool:
         realtime.get("action_prefix") is not None
         or realtime.get("guidance_actions") is not None
     )
+
+
+def _grouped_rtc_enabled(server_args: ServerArgs | None) -> bool:
+    """RTC rows join prefix groups only when session batching is opted in."""
+    config = getattr(server_args, "pipeline_config", None)
+    return bool(getattr(config, "supports_independent_action_sessions", False))
 
 
 def rtc_guidance(batch: Req) -> Pi05RTCGuidance | None:
@@ -144,9 +145,9 @@ def _grouped_fingerprint(
         return ("single", id(batch))
     if (
         batch.is_warmup
-        # RTC guidance runs only on the batch-1 action path unless the
-        # grouped-RTC research gate is on.
-        or (_has_rtc_rows(batch) and not GROUPED_RTC_ENABLED)
+        # RTC guidance runs on the batch-1 action path unless session
+        # batching is opted in.
+        or (_has_rtc_rows(batch) and not _grouped_rtc_enabled(server_args))
         or get_vla_split_group() is not None
         or _effective_prefix_cache_enabled(batch, server_args)
         or batch.generator is not None
@@ -414,7 +415,7 @@ class VLAActionDenoisingStage(PipelineStage):
             if (
                 _has_rtc_rows(batch)
                 and prefix_context is not None
-                and not GROUPED_RTC_ENABLED
+                and not _grouped_rtc_enabled(server_args)
             ):
                 # The prefix stage encodes RTC requests alone; a grouped one
                 # would shift the rows the other requests read.
@@ -442,7 +443,9 @@ class VLAActionDenoisingStage(PipelineStage):
             start = time.perf_counter()
             options = vla_options(group_batches[0])
             observation = vla_state(group_batches[0])["observation_group"]
-            rows = _grouped_rtc_rows(group, prefix_context)
+            rows = _grouped_rtc_rows(
+                group, prefix_context, _grouped_rtc_enabled(server_args)
+            )
             rtc_kwargs = {}
             if rows is not None:
                 rtc_kwargs["rtc_guidance"] = Pi05RTCBatchGuidance(
@@ -651,7 +654,7 @@ class VLAActionDenoisingStage(PipelineStage):
 
 
 def _grouped_rtc_rows(
-    group: list[tuple[int, Req]], prefix_context: Any
+    group: list[tuple[int, Req]], prefix_context: Any, enabled: bool
 ) -> list[Req] | None:
     """Requests ordered by their prefix row when the group carries RTC rows.
 
@@ -661,7 +664,7 @@ def _grouped_rtc_rows(
     """
     if not any(_has_rtc_rows(batch) for _, batch in group):
         return None
-    if not GROUPED_RTC_ENABLED:
+    if not enabled:
         raise RuntimeError("pi0.5 RTC request was grouped at prefix encoding")
     size = prefix_context.prefix_pad_masks.shape[0]
     rows: list[Req | None] = [None] * size

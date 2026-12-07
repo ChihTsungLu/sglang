@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 
+from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.runtime.models.vlas import pi05_policy
 from sglang.multimodal_gen.runtime.models.vlas.pi05_policy import Pi05PolicyModel
 from sglang.multimodal_gen.runtime.pipelines_core.stages import vla
@@ -432,7 +433,17 @@ class DirectStage(vla.VLAActionDenoisingStage):
         return self.forward(batch, server_args)
 
 
-SERVER_ARGS = SimpleNamespace(pipeline_config=SimpleNamespace(output_action_dim=A))
+SERVER_ARGS = SimpleNamespace(
+    pipeline_config=SimpleNamespace(
+        output_action_dim=A, supports_independent_action_sessions=True
+    )
+)
+# The shipped default: session batching (and so grouped RTC) off.
+SERVER_ARGS_OFF = SimpleNamespace(
+    pipeline_config=SimpleNamespace(
+        output_action_dim=A, supports_independent_action_sessions=False
+    )
+)
 
 
 def stage_group(seed, batch=6):
@@ -471,8 +482,7 @@ def batch1_stage_output(noise_row, committed, soft):
 
 
 @pytest.mark.parametrize("ragged", [True, False], ids=["ragged", "padded"])
-def test_stage_grouped_rtc_equals_batch1_stage_per_request(monkeypatch, ragged):
-    monkeypatch.setattr(vla, "GROUPED_RTC_ENABLED", True)
+def test_stage_grouped_rtc_equals_batch1_stage_per_request(ragged):
     noise, rows, reqs = stage_group(21)
     order = [4, 1, 5, 0, 3, 2]  # the action stage may see another order
     policy = BatchToyPolicy(ragged=ragged)
@@ -493,9 +503,8 @@ def test_stage_grouped_rtc_equals_batch1_stage_per_request(monkeypatch, ragged):
 
 
 def test_stage_mutant_reversed_rows_is_detected(monkeypatch):
-    monkeypatch.setattr(vla, "GROUPED_RTC_ENABLED", True)
     original = vla._grouped_rtc_rows
-    monkeypatch.setattr(vla, "_grouped_rtc_rows", lambda g, c: original(g, c)[::-1])
+    monkeypatch.setattr(vla, "_grouped_rtc_rows", lambda *a: original(*a)[::-1])
     noise, rows, reqs = stage_group(22)
     DirectStage(BatchToyPolicy()).run_grouped_requests(reqs, SERVER_ARGS)
     mismatched = [
@@ -510,7 +519,6 @@ def test_stage_mutant_reversed_rows_is_detected(monkeypatch):
 
 
 def test_stage_mutant_dropped_batch_guidance_is_detected(monkeypatch):
-    monkeypatch.setattr(vla, "GROUPED_RTC_ENABLED", True)
     monkeypatch.setattr(vla, "Pi05RTCBatchGuidance", lambda rows: None)
     noise, rows, reqs = stage_group(23)
     # The model receives rtc_guidance=None, i.e. guidance dropped; the committed
@@ -527,8 +535,7 @@ def test_stage_mutant_dropped_batch_guidance_is_detected(monkeypatch):
     assert mismatched == [row for row, (c, _) in enumerate(rows) if c is not None]
 
 
-def test_stage_refuses_inconsistent_row_mapping(monkeypatch):
-    monkeypatch.setattr(vla, "GROUPED_RTC_ENABLED", True)
+def test_stage_refuses_inconsistent_row_mapping():
     stage = DirectStage(BatchToyPolicy())
     _, _, reqs = stage_group(24)
     with pytest.raises(RuntimeError, match="missing a prefix row"):
@@ -539,17 +546,17 @@ def test_stage_refuses_inconsistent_row_mapping(monkeypatch):
         stage.run_grouped_requests(reqs, SERVER_ARGS)
 
 
-def test_gate_off_keeps_the_validated_routing(monkeypatch):
-    assert vla.GROUPED_RTC_ENABLED is False
+def test_default_config_keeps_rtc_on_the_batch1_path():
+    assert not Pi05PipelineConfig().supports_independent_action_sessions
     _, _, reqs = stage_group(26)
     with pytest.raises(RuntimeError, match="grouped at prefix encoding"):
-        DirectStage(BatchToyPolicy()).run_grouped_requests(reqs, SERVER_ARGS)
+        DirectStage(BatchToyPolicy()).run_grouped_requests(reqs, SERVER_ARGS_OFF)
     req = stage_request(None, np.ones((2, A), np.float32))
     assert vla._grouped_fingerprint(req, None)[0] == "single"
+    assert vla._grouped_fingerprint(req, SERVER_ARGS_OFF)[0] == "single"
 
 
-def test_gate_on_lets_rtc_into_prefix_groups(monkeypatch):
-    monkeypatch.setattr(vla, "GROUPED_RTC_ENABLED", True)
+def test_opt_in_lets_rtc_into_prefix_groups():
     req = stage_request(None, np.ones((2, A), np.float32))
     req.action_horizon, req.action_dim = H, A
     req.extra["vla"]["observation_batch"] = SimpleNamespace(
@@ -559,14 +566,15 @@ def test_gate_on_lets_rtc_into_prefix_groups(monkeypatch):
         tokens=torch.zeros(1, 3),
         token_masks=torch.zeros(1, 3),
     )
-    args = SimpleNamespace(disable_conditioning_cache=True)
+    args = SimpleNamespace(
+        disable_conditioning_cache=True, pipeline_config=SERVER_ARGS.pipeline_config
+    )
     assert vla._grouped_fingerprint(req, args)[0] == "grouped"
 
 
-def test_ordinary_groups_are_unchanged(monkeypatch):
+def test_ordinary_groups_are_unchanged():
     """Without RTC rows the group keeps the original order-based mapping."""
-    for gate in (False, True):
-        monkeypatch.setattr(vla, "GROUPED_RTC_ENABLED", gate)
+    for server_args in (SERVER_ARGS_OFF, SERVER_ARGS):
         gen = torch.Generator().manual_seed(27)
         noise = torch.randn(3, H, A, generator=gen)
         ctx, obs = prefix(3), SimpleNamespace(noise=noise, batch_size=3)
@@ -576,7 +584,7 @@ def test_ordinary_groups_are_unchanged(monkeypatch):
             r.extra["vla"].update(prefix_context_group=ctx, observation_group=obs)
             reqs.append(r)
         policy = BatchToyPolicy()
-        DirectStage(policy).run_grouped_requests(reqs, SERVER_ARGS)
+        DirectStage(policy).run_grouped_requests(reqs, server_args)
         assert policy.calls == [("ragged", None)]
         for row, req in enumerate(reqs):
             assert np.array_equal(

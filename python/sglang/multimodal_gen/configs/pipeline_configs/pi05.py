@@ -39,9 +39,10 @@ class Pi05PipelineConfig(PipelineConfig):
     # returned verbatim; guidance_actions blend the overlap after them.
     supports_action_prefix: bool = True
     supports_rtc_guidance: bool = True
-    # Batch chunks of different realtime sessions together (research; off).
+    # Batch chunks of different realtime sessions together (opt-in; off).
     # Needs the scheduler's per-member admission and deadline-aware batch
-    # formation. RTC chunks still run alone unless grouped RTC is enabled.
+    # formation. RTC chunks are grouped too, each row keeping its own guidance.
+    # Grouped rows are not bit-identical to batch-1 runs.
     supports_independent_action_sessions: bool = False
     default_num_inference_steps: int = 10
     time_embedding_min_period: float = 4e-3
