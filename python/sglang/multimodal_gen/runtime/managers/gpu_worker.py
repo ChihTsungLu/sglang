@@ -1010,10 +1010,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                         "Grouped pipeline returned fewer outputs than requests."
                     ) from e
                 raise
-            logger.error(
-                f"Error executing {error_context}: {e}",
-                exc_info=True,
-            )
+            if self._is_expected_action_rejection(e, log_reqs):
+                # A late or stale realtime chunk: the client gets its 408 / 409.
+                logger.info("Rejected %s: %s", error_context, e)
+            else:
+                logger.error(
+                    f"Error executing {error_context}: {e}",
+                    exc_info=True,
+                )
             if isinstance(e, _oom_exceptions()):
                 logger.warning(OOM_MSG)
             if output_batch is None:
@@ -1048,6 +1052,17 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     succeeded=output_batch is not None and output_batch.error is None,
                 )
         return output_batch
+
+    @staticmethod
+    def _is_expected_action_rejection(error: Exception, reqs) -> bool:
+        """An elapsed deadline (408) or a committed-step conflict (409) of action sessions."""
+        if isinstance(error, ActionDeadlineExceeded):
+            return True
+        return (
+            isinstance(error, ValueError)
+            and str(error).startswith("action_chunk_conflict")
+            and all(req.extra.get("action_session") for req in reqs)
+        )
 
     def _commit_realtime_sessions(self, log_reqs):
         live_sessions = []
