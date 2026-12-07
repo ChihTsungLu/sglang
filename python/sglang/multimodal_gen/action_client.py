@@ -20,11 +20,17 @@ class ActionChunkBuffer:
     _request: dict | None = field(default=None, init=False, repr=False)
     _prefix_len: int = field(default=0, init=False, repr=False)
 
-    def request(self, deadline_unix_ms: int, prefix_steps: int) -> dict:
+    def request(
+        self, deadline_unix_ms: int, prefix_steps: int, guidance_steps: int = 0
+    ) -> dict:
+        """``prefix_steps`` are committed and kept on accept; the next
+        ``guidance_steps`` only guide the new chunk, whose rows replace them."""
         if deadline_unix_ms <= time.time_ns() // 1_000_000:
             raise TimeoutError("Action deadline elapsed")
         if type(prefix_steps) is not int or prefix_steps < 0:
             raise ValueError("prefix_steps must be a nonnegative integer")
+        if type(guidance_steps) is not int or guidance_steps < 0:
+            raise ValueError("guidance_steps must be a nonnegative integer")
         self._request = dict(
             request_id=uuid.uuid4().hex,
             session_id=self.session_id,
@@ -33,7 +39,16 @@ class ActionChunkBuffer:
         )
         prefix = [] if self._actions is None else self._actions[:prefix_steps].tolist()
         self._prefix_len = len(prefix)
-        return {**self._request, "action_prefix": prefix}
+        payload = {**self._request, "action_prefix": prefix}
+        if guidance_steps:
+            payload["guidance_actions"] = (
+                []
+                if self._actions is None
+                else self._actions[
+                    prefix_steps : prefix_steps + guidance_steps
+                ].tolist()
+            )
+        return payload
 
     def accept(self, response: dict) -> bool:
         tag = response.get("realtime")

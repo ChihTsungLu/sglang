@@ -35,6 +35,10 @@ class Pi05PipelineConfig(PipelineConfig):
     state_dim: int = 32
     output_action_dim: int = 32
     n_action_steps: int = 50
+    # Realtime chunks: prefix rows get full RTC guidance weight, then are
+    # returned verbatim; guidance_actions blend the overlap after them.
+    supports_action_prefix: bool = True
+    supports_rtc_guidance: bool = True
     default_num_inference_steps: int = 10
     time_embedding_min_period: float = 4e-3
     time_embedding_max_period: float = 4.0

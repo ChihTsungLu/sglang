@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_tensor_from_rank,
     get_vla_split_group,
 )
+from sglang.multimodal_gen.runtime.vla.pi05_rtc import Pi05RTCGuidance
 from sglang.multimodal_gen.runtime.vla.pi05_segment import (
     Pi05FlowState,
     advance_pi05_segment,
@@ -35,6 +36,27 @@ from sglang.multimodal_gen.runtime.vla.prefix_cache import (
     VLAPrefixCacheManager,
     slice_prefix_context,
 )
+
+
+def _has_rtc_rows(batch: Req) -> bool:
+    realtime = (getattr(batch, "extra", None) or {}).get("action_realtime") or {}
+    return not batch.is_warmup and (
+        realtime.get("action_prefix") is not None
+        or realtime.get("guidance_actions") is not None
+    )
+
+
+def rtc_guidance(batch: Req) -> Pi05RTCGuidance | None:
+    """RTC guidance from a realtime chunk request, or None for ordinary requests."""
+    if not _has_rtc_rows(batch):
+        return None
+    realtime = batch.extra["action_realtime"]
+    prefix = realtime.get("action_prefix")
+    guidance = realtime.get("guidance_actions")
+    rows = np.concatenate([r for r in (prefix, guidance) if r is not None])
+    return Pi05RTCGuidance(
+        torch.from_numpy(rows)[None], 0 if prefix is None else len(prefix)
+    )
 
 
 def vla_state(batch: Req) -> dict[str, Any]:
@@ -114,6 +136,8 @@ def _grouped_fingerprint(
         return ("single", id(batch))
     if (
         batch.is_warmup
+        # RTC guidance runs only on the batch-1 action path.
+        or _has_rtc_rows(batch)
         or get_vla_split_group() is not None
         or _effective_prefix_cache_enabled(batch, server_args)
         or batch.generator is not None
@@ -377,6 +401,10 @@ class VLAActionDenoisingStage(PipelineStage):
 
         def action_fingerprint(batch: Req) -> tuple[Any, ...]:
             prefix_context = vla_state(batch).get("prefix_context_group")
+            if _has_rtc_rows(batch) and prefix_context is not None:
+                # The prefix stage encodes RTC requests alone; a grouped one
+                # would shift the rows the other requests read.
+                raise RuntimeError("pi0.5 RTC request was grouped at prefix encoding")
             if prefix_context is None:
                 return ("single", id(batch))
             return (
@@ -455,6 +483,10 @@ class VLAActionDenoisingStage(PipelineStage):
             state = vla_state(batch)
             if batch.is_warmup or "pi05_segment_length" not in state:
                 raise RuntimeError("Cannot mix segmented and ordinary action requests")
+            if rtc_guidance(batch) is not None:
+                raise ValueError(
+                    "pi0.5 RTC guidance does not support segmented actions"
+                )
             prefix = state["prefix_context"]
             if model._can_use_action_sequence_parallel(
                 prefix, model.config.action_horizon
@@ -523,6 +555,10 @@ class VLAActionDenoisingStage(PipelineStage):
         observation = state.get("observation_batch")
         split = get_vla_split_group()
         prefix_context = state.get("prefix_context")
+        guidance = rtc_guidance(batch)
+        if guidance is not None and split is not None:
+            # Every rank raises here, before any rank waits on a broadcast.
+            raise ValueError("pi0.5 RTC guidance does not support split VLA stages")
         should_run_action = (
             split is None or self.policy_model.should_run_action_denoise(prefix_context)
         )
@@ -536,6 +572,8 @@ class VLAActionDenoisingStage(PipelineStage):
         elif should_run_action:
             # broadcast PrefixContext from action root rank to action ranks
             noise = observation.noise if observation is not None else None
+            # Only RTC requests pass the keyword, so other calls stay unchanged.
+            rtc_kwargs = {} if guidance is None else {"rtc_guidance": guidance}
             actions = self.policy_model.sample_actions(
                 observation,
                 prefix_context,
@@ -543,7 +581,14 @@ class VLAActionDenoisingStage(PipelineStage):
                 num_steps=batch.num_inference_steps,
                 use_cuda_graph=_cuda_graph_enabled(batch),
                 generator=batch.generator,
+                **rtc_kwargs,
             )
+            prefix = batch.extra.get("action_realtime", {}).get("action_prefix")
+            if guidance is not None and prefix is not None:
+                # Committed rows are returned verbatim, as for other prefix policies.
+                actions[0, : len(prefix), : prefix.shape[1]] = torch.from_numpy(
+                    prefix
+                ).to(actions.device, actions.dtype)
             synchronize_vla_action_tensor(actions)
         else:
             actions = None
