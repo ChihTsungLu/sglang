@@ -36,26 +36,49 @@ def parse_chunk_request(value, config):
     step = value.get("start_step")
     if type(step) is not int or step < 0:
         raise ValueError("realtime.start_step must be a nonnegative control step")
-    prefix = value.get("action_prefix")
-    if prefix is not None and not isinstance(prefix, (list, tuple, np.ndarray)):
-        raise ValueError("action_prefix must be an array of controller commands")
-    if prefix is not None and np.asarray(prefix).ndim == 0:
-        raise ValueError("action_prefix must be a matrix")
-    if prefix is not None and len(prefix):
-        if not getattr(config, "supports_action_prefix", False):
-            raise ValueError("This policy does not support action-prefix conditioning")
-        prefix = np.asarray(prefix, dtype=np.float32)
+    # Rows use the same space and width as the actions the policy returns.
+    width = getattr(config, "output_action_dim", config.action_dim)
+
+    def action_rows(name, capability, message):
+        rows = value.get(name)
+        if rows is not None and not isinstance(rows, (list, tuple, np.ndarray)):
+            raise ValueError(f"{name} must be an array of controller commands")
+        if rows is not None and np.asarray(rows).ndim == 0:
+            raise ValueError(f"{name} must be a matrix")
+        if rows is None or not len(rows):
+            return None
+        if not getattr(config, capability, False):
+            raise ValueError(message)
+        rows = np.asarray(rows, dtype=np.float32)
         if (
-            prefix.ndim != 2
-            or prefix.shape[1] != config.action_dim
-            or len(prefix) > config.action_horizon
-            or not np.isfinite(prefix).all()
+            rows.ndim != 2
+            or rows.shape[1] != width
+            or len(rows) > config.action_horizon
+            or not np.isfinite(rows).all()
         ):
             raise ValueError(
-                "action_prefix must be finite controller-space rows [steps, action_dim] within the policy horizon"
+                f"{name} must be finite controller-space rows [steps, action_dim] within the policy horizon"
             )
-    else:
-        prefix = None
+        return rows
+
+    prefix = action_rows(
+        "action_prefix",
+        "supports_action_prefix",
+        "This policy does not support action-prefix conditioning",
+    )
+    # Soft rows after the committed prefix. The client keeps the new actions
+    # for these steps; unsupported policies reject them instead of ignoring them.
+    guidance = action_rows(
+        "guidance_actions",
+        "supports_rtc_guidance",
+        "This policy does not support RTC guidance actions",
+    )
+    if (
+        guidance is not None
+        and (0 if prefix is None else len(prefix)) + len(guidance)
+        > config.action_horizon
+    ):
+        raise ValueError("action_prefix and guidance_actions exceed the policy horizon")
     request_id = value.get("request_id")
     if request_id is not None and (
         not isinstance(request_id, str) or not 1 <= len(request_id) <= 256
@@ -67,4 +90,5 @@ def parse_chunk_request(value, config):
         "session_id": session,
         "start_step": step,
         "action_prefix": prefix,
+        "guidance_actions": guidance,
     }
